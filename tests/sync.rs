@@ -238,6 +238,25 @@ mod sync {
     }
 
     #[test]
+    fn idle_recorder_keeps_no_samples() {
+        let mut h: SyncHistogram<_> = Histogram::<u64>::new_with_max(TRACKABLE_MAX, SIGFIG)
+            .unwrap()
+            .into();
+
+        let mut r = h.recorder();
+        r += TEST_VALUE_LEVEL;
+        let i = r.idle();
+        h.refresh();
+        assert_eq!(h.count_at(TEST_VALUE_LEVEL), 1);
+
+        drop(i);
+        r += TEST_VALUE_LEVEL;
+        let _i = r.into_idle();
+        h.refresh();
+        assert_eq!(h.count_at(TEST_VALUE_LEVEL), 2);
+    }
+
+    #[test]
     fn clone_idle_recorder() {
         let mut h: SyncHistogram<_> = Histogram::<u64>::new_with_max(TRACKABLE_MAX, SIGFIG)
             .unwrap()

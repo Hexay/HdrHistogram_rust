@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   compression, and `-cr` was read as `--compression=r` with resize
   silently disabled.
 
+### Fixed
+- Samples recorded before `Recorder::idle` or `Recorder::into_idle` are
+  now visible after the next `SyncHistogram::refresh`.
+
 ### Removed
 
 ## [7.6.0] - 2026-07-18

@@ -59,23 +59,16 @@ impl<C: Counter> Clone for Recorder<C> {
 
 impl<C: Counter> Drop for Recorder<C> {
     fn drop(&mut self) {
-        // we'll need to decrement the # of recorders
-        let mut truth = self.shared.truth.lock().unwrap();
-        truth.recorders -= 1;
-
-        // we also want to communicate the remainder of our samples to the reader
-        // we do this under the lock so that if the reader reads .recorders after we update it
-        // above, it is guaranteed to see the samples from this recorder.
-        // we also _have_ to do it at some point during drop as the reader _may_ have read
-        // .recorders _before_ we decremented it above, in which case it's blocking on us!
-        // note that we cannot call self.update() here as it would drop the mutex guard
-        let h = Histogram::new_from(&self.local);
-        let h = std::mem::replace(&mut self.local, h);
-        let _ = self.shared.sender.send(h).is_ok(); // if this is err, the reader went away
-
-        // explicitly drop guard to ensure we don't accidentally drop it above
-        drop(truth);
+        self.deactivate();
     }
+}
+
+/// The samples of one [`Recorder`].
+#[derive(Debug)]
+struct Shard<C: Counter> {
+    histogram: Histogram<C>,
+    /// Whether the reader waits for this one, because the recorder saw a new phase.
+    phased: bool,
 }
 
 #[derive(Debug)]
@@ -86,7 +79,7 @@ struct Critical {
 #[derive(Debug)]
 struct Shared<C: Counter> {
     truth: Mutex<Critical>,
-    sender: crossbeam_channel::Sender<Histogram<C>>,
+    sender: crossbeam_channel::Sender<Shard<C>>,
     phase: atomic::AtomicUsize,
 }
 
@@ -168,7 +161,7 @@ impl<C: Counter> Recorder<C> {
         let r = f(&mut self.local);
         let phase = self.shared.phase.load(atomic::Ordering::Acquire);
         if phase != self.last_phase {
-            self.update();
+            self.send(true);
             self.last_phase = phase;
         }
         r
@@ -180,26 +173,26 @@ impl<C: Counter> Recorder<C> {
         std::mem::replace(&mut self.local, h)
     }
 
-    fn update(&mut self) {
-        let h = self.shed();
-        let _ = self.shared.sender.send(h).is_ok(); // if this is err, the reader went away
+    fn send(&mut self, phased: bool) {
+        let histogram = self.shed();
+        let _ = self.shared.sender.send(Shard { histogram, phased }).is_ok(); // if this is err, the reader went away
     }
 
     fn deactivate(&mut self) {
-        let phase;
-        {
-            // we're leaving rotation, so we need to decrement .recorders
-            let mut crit = self.shared.truth.lock().unwrap();
-            crit.recorders -= 1;
+        // we're leaving rotation, so we need to decrement .recorders
+        let shared = Arc::clone(&self.shared);
+        let mut crit = shared.truth.lock().unwrap();
+        crit.recorders -= 1;
 
-            // make sure we don't hold up the current phase shift (if any)
-            phase = self.shared.phase.load(atomic::Ordering::Acquire);
-            if phase != self.last_phase {
-                // can't call self.update() due to borrow of self.shared above
-                let h = Histogram::new_from(&self.local);
-                let h = std::mem::replace(&mut self.local, h);
-                let _ = self.shared.sender.send(h).is_ok(); // if this is err, the reader went away
-            }
+        // we also want to communicate the remainder of our samples to the reader
+        // we do this under the lock so that if the reader reads .recorders after we update it
+        // above, it is guaranteed to see the samples from this recorder.
+        // if the phase changed, the reader read .recorders _before_ we decremented it above, so we
+        // have to send something even without samples, as it's blocking on us!
+        let phase = shared.phase.load(atomic::Ordering::Acquire);
+        let phased = phase != self.last_phase;
+        if phased || !self.local.is_empty() {
+            self.send(phased);
         }
         self.last_phase = phase;
     }
@@ -296,7 +289,7 @@ impl<C: Counter> Recorder<C> {
 pub struct SyncHistogram<C: Counter> {
     merged: Histogram<C>,
     shared: Arc<Shared<C>>,
-    receiver: crossbeam_channel::Receiver<Histogram<C>>,
+    receiver: crossbeam_channel::Receiver<Shard<C>>,
 }
 
 impl<C: Counter> SyncHistogram<C> {
@@ -306,31 +299,33 @@ impl<C: Counter> SyncHistogram<C> {
         // time to start a phase change
         // we first want to drain any histograms left over by dropped recorders
         // note that we do this _before_ incrementing the phase, so we know they're "old"
-        while let Ok(h) = self.receiver.try_recv() {
+        while let Ok(shard) = self.receiver.try_recv() {
             self.merged
-                .add(&h)
+                .add(&shard.histogram)
                 .expect("TODO: failed to merge histogram");
         }
 
         // make sure no recorders can join or leave in the middle of this
-        let recorders = self.shared.truth.lock().unwrap().recorders;
+        let crit = self.shared.truth.lock().unwrap();
+        let recorders = crit.recorders;
 
         // then, we tell writers to phase
         let _ = self.shared.phase.fetch_add(1, atomic::Ordering::AcqRel);
+        drop(crit);
 
         // we want to wait for writers to all have phased
         let mut phased = 0;
 
         // at this point, we expect to get at least truth.recorders histograms
         while phased < recorders {
-            let h = if let Some(end) = end {
+            let shard = if let Some(end) = end {
                 let now = time::Instant::now();
                 if now > end {
                     break;
                 }
 
                 match self.receiver.recv_timeout(end - now) {
-                    Ok(h) => h,
+                    Ok(shard) => shard,
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => unreachable!(),
                 }
@@ -341,15 +336,18 @@ impl<C: Counter> SyncHistogram<C> {
             };
 
             self.merged
-                .add(&h)
+                .add(&shard.histogram)
                 .expect("TODO: failed to merge histogram");
-            phased += 1;
+            // recorders that left before the phase change may have sent samples, too
+            if shard.phased {
+                phased += 1;
+            }
         }
 
         // we also gobble up extra histograms we may have been sent from more dropped writers
-        while let Ok(h) = self.receiver.try_recv() {
+        while let Ok(shard) = self.receiver.try_recv() {
             self.merged
-                .add(&h)
+                .add(&shard.histogram)
                 .expect("TODO: failed to merge histogram");
         }
     }
