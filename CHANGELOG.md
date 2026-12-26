@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
   compression, and `-cr` was read as `--compression=r` with resize
   silently disabled.
 
+### Fixed
+- Histograms with the same samples but different array sizes are now
+  equal in both directions.
+
 ### Removed
 
 ## [7.6.0] - 2026-07-18

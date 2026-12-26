@@ -567,3 +567,17 @@ fn recorded_only_zeros() {
     h += 0;
     assert_eq!(h.iter_recorded().count(), 1);
 }
+
+#[test]
+fn equality_ignores_array_size() {
+    let mut small = Histogram::<u64>::new_with_max(1000, SIGFIG).unwrap();
+    let mut large = Histogram::<u64>::new_with_max(1_000_000, SIGFIG).unwrap();
+    small.record(5).unwrap();
+    large.record(5).unwrap();
+    assert!(small == large);
+    assert!(large == small);
+
+    large.record(6).unwrap();
+    assert!(small != large);
+    assert!(large != small);
+}

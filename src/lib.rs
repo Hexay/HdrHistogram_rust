@@ -1991,12 +1991,10 @@ where
             return false;
         }
 
-        (0..self.counts.len()).all(|i| {
-            self.counts[i]
-                == match other.count_at_index(i) {
-                    Some(c) => c,
-                    None => return false,
-                }
+        // the lengths can differ, for example after resizing; missing counts are zero
+        (0..self.counts.len().max(other.counts.len())).all(|i| {
+            self.count_at_index(i).unwrap_or_else(T::zero)
+                == other.count_at_index(i).unwrap_or_else(F::zero)
         })
     }
 }
